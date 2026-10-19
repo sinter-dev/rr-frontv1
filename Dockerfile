@@ -7,8 +7,13 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm install
 
-# Copy all files
+# Copy all files (.env is excluded by .dockerignore)
 COPY . .
+
+# NEXT_PUBLIC_* values are baked into the browser bundle at build time,
+# so they must be passed in as build arguments (see docker-compose.yml).
+ARG NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 
 # Build the Next.js app
 RUN npm run build
