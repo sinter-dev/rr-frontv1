@@ -2,9 +2,10 @@
 // One authenticated fetch wrapper used by every CRUD screen.
 // - attaches the JWT access token
 // - parses DRF error shapes into a readable message
-// - on 401 clears the session and bounces to login
+// - on 401 renews the access token once and tries again; if that fails too,
+//   clears the session and bounces to login
 
-import { clearSession, getAccessToken } from "@/lib/auth/auth-storage";
+import { clearSession, getAccessToken, getRefreshToken, saveAccessToken } from "@/lib/auth/auth-storage";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -12,10 +13,13 @@ export class ApiError extends Error {
   status: number;
   // field -> messages, when DRF returns per-field validation errors
   fieldErrors?: Record<string, string[]>;
-  constructor(status: number, message: string, fieldErrors?: Record<string, string[]>) {
+  // the response exactly as sent, for screens with nested errors
+  data?: unknown;
+  constructor(status: number, message: string, fieldErrors?: Record<string, string[]>, data?: unknown) {
     super(message);
     this.status = status;
     this.fieldErrors = fieldErrors;
+    this.data = data;
   }
 }
 
@@ -45,10 +49,37 @@ interface RequestOptions {
   auth?: boolean;
 }
 
-export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
+// Access tokens only last a few minutes. Without this, somebody who spends
+// longer than that on a form is logged out when they press Save.
+// Several requests can fail at once, so they share one renewal.
+let renewal: Promise<boolean> | null = null;
+
+function renewAccessToken(): Promise<boolean> {
+  renewal ??= (async () => {
+    const refresh = getRefreshToken();
+    if (!refresh) return false;
+    const res = await fetch(`${API_URL}/api/auth/token/refresh/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh }),
+    });
+    if (!res.ok) return false;
+    saveAccessToken((await res.json()).access);
+    return true;
+  })()
+    .catch(() => false)
+    .finally(() => {
+      renewal = null;
+    });
+  return renewal;
+}
+
+export async function apiFetch<T>(path: string, options: RequestOptions = {}, isRetry = false): Promise<T> {
   const { method = "GET", body, auth = true } = options;
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  // Files go as FormData; the browser then sets the right Content-Type itself.
+  const isFile = body instanceof FormData;
+  const headers: Record<string, string> = isFile ? {} : { "Content-Type": "application/json" };
   if (auth) {
     const token = getAccessToken();
     // if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -60,14 +91,16 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     res = await fetch(`${API_URL}${path}`, {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: isFile ? body : body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw new ApiError(0, "Cannot reach the server. Check your connection and try again.");
   }
 
-  // 401 -> session is dead; clear and send to login
+  // 401 -> renew the token once; if that fails the session is dead, so
+  // clear it and send to login
   if (res.status === 401) {
+    if (auth && !isRetry && (await renewAccessToken())) return apiFetch<T>(path, options, true);
     clearSession();
     if (typeof window !== "undefined") window.location.href = "/auth/v1/login";
     throw new ApiError(401, "Your session has expired. Please log in again.");
@@ -85,7 +118,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
 
   if (!res.ok) {
     const { message, fieldErrors } = parseErrorBody(data);
-    throw new ApiError(res.status, message, fieldErrors);
+    throw new ApiError(res.status, message, fieldErrors, data);
   }
 
   return data as T;

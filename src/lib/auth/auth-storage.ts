@@ -24,6 +24,14 @@ export function getAccessToken(): string | undefined {
   return getClientCookie(ACCESS_TOKEN_COOKIE);
 }
 
+export function getRefreshToken(): string | undefined {
+  return getClientCookie(REFRESH_TOKEN_COOKIE);
+}
+
+export function saveAccessToken(access: string) {
+  setClientCookie(ACCESS_TOKEN_COOKIE, access, 1);
+}
+
 export function getStoredUser(): AuthUser | null {
   if (typeof window === "undefined") return null;
   const raw = localStorage.getItem(USER_STORAGE_KEY);
